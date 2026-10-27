@@ -11,6 +11,8 @@ CardioLens AI predicts a person's risk of cardiovascular disease from 11 basic h
 > [!IMPORTANT]
 > This is a research and learning project, not a medical tool. Do not use it to diagnose or treat anyone.
 
+What the models were trained on, how they were tested, where they fail and what they must not be used for: see the **[model card](MODEL_CARD.md)**.
+
 The backend runs on Render's free tier, which sleeps when idle, so the first request can take up to a minute. The app shows a "waking up" message while it starts, and one-click example patients let you try it straight away.
 
 ## Features
