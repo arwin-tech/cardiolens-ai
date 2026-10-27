@@ -7,3 +7,5 @@ requirements-dev.txt
 *.env
 Dockerfile
 .dockerignore
+test_fixtures/
+models/*.pkl

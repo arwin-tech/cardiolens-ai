@@ -166,6 +166,21 @@ class TestCardioLensAPI:
         csv = self.HEADER.replace(",", ";") + "52;1;165;82;145;90;2;1;0;0;1\n"
         assert self._upload(client, csv).json()["scored_records"] == 1
 
+    def test_batch_line_numbers_match_the_file(self, client):
+        """Blank lines are ignored, and a skipped row is reported with its real line number"""
+        csv = self.HEADER + "52,1,165,82,145,90,2,1,0,0,1\n" + "\n" + "52,1,165,,145,90,2,1,0,0,1\n"
+        body = self._upload(client, csv).json()
+        assert body["total_records"] == 2
+        assert body["skipped"][0]["line"] == 4
+
+    def test_batch_handles_excel_files_with_extra_columns(self, client):
+        """Excel adds a hidden byte-order mark; extra columns come back untouched, numbers as numbers"""
+        csv = "\ufeffpatient_id,Note," + self.HEADER + "P-17,,52,1,165,82,145,90,2,1,0,0,1\n"
+        body = self._upload(client, csv).json()
+        assert body["scored_records"] == 1
+        row = body["results"][0]
+        assert row["patient_id"] == "P-17" and row["note"] is None and row["age"] == 52
+
     def test_batch_rejects_missing_columns(self, client):
         response = self._upload(client, "age,gender\n52,1\n")
         assert response.status_code == 400
@@ -301,3 +316,40 @@ def test_nhanes_model_uses_medication(api):
     assert r0["model_id"] == "nhanes" and r0["risk_range"] is not None
     assert r0["risk_probability"] != r1["risk_probability"]
     assert api.post("/api/counterfactuals?model=nhanes", json=base).status_code == 200
+
+
+# ----------------------------------------------------------------------------
+# Lean server: native XGBoost model, no pandas or scikit-learn (faster cold starts)
+# ----------------------------------------------------------------------------
+import ast  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+BACKEND_DIR = Path(__file__).resolve().parent
+
+
+class TestLeanServer:
+    def test_native_model_matches_the_original_pipeline(self):
+        """kaggle_model.json was exported from model_pipeline.pkl and must score exactly like it"""
+        from backend.main import MODELS
+        ref = json.loads((BACKEND_DIR / "test_fixtures" / "kaggle_reference_predictions.json").read_text())
+        model = MODELS["kaggle"]
+        assert np.abs(model.predict_matrix(ref["patients"]) - np.array(ref["risk"])).max() < 1e-6
+        contribs = model.model.predict(model._matrix(ref["patients"][:20]), pred_contribs=True)
+        assert np.abs(contribs - np.array(ref["shap_first_20"])).max() < 1e-6
+
+    def test_server_does_not_depend_on_pandas_or_scikit_learn(self):
+        """XGBoost imports these whenever they are installed, which slowed every cold start"""
+        requirements = (BACKEND_DIR / "requirements.txt").read_text().lower()
+        for lib in ("pandas", "joblib", "scikit-learn"):
+            assert not re.search(rf"^{lib}\b", requirements, re.MULTILINE), f"{lib} is back in requirements.txt"
+        imported = set()
+        for node in ast.parse((BACKEND_DIR / "main.py").read_text()).body:
+            if isinstance(node, ast.Import):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        assert not imported & {"pandas", "joblib", "sklearn"}

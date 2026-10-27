@@ -8,9 +8,11 @@ privacy-safe monitoring counts.
 """
 
 import asyncio
+import csv
 import io
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -18,10 +20,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import joblib
 import numpy as np
-import pandas as pd
-import xgboost as xgb
+import xgboost as xgb  # scikit-learn and pandas are deliberately NOT installed: XGBoost imports
+                     # them whenever they are present, which slowed every cold start on Render
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -45,12 +46,15 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
-MODEL_PATH = MODELS_DIR / "model_pipeline.pkl"
+MODEL_PATH = MODELS_DIR / "kaggle_model.json"  # exported from model_pipeline.pkl; predictions identical
 METADATA_PATH = BASE_DIR / "models" / "model_metadata.json"
 
 # Override from environment if needed
 if os.getenv("MODEL_PATH"):
     MODEL_PATH = Path(os.getenv("MODEL_PATH"))
+    # Older deployments point MODEL_PATH at the scikit-learn pickle; use the JSON export beside it instead
+    if MODEL_PATH.suffix == ".pkl" and (MODEL_PATH.parent / "kaggle_model.json").exists():
+        MODEL_PATH = MODEL_PATH.parent / "kaggle_model.json"
 if os.getenv("METADATA_PATH"):
     METADATA_PATH = Path(os.getenv("METADATA_PATH"))
 
@@ -199,11 +203,15 @@ class ModelBundle:
             if not self.model_path.exists():
                 logger.warning(f"✗ {self.id}: model file not found at {self.model_path}")
                 return
-            if self.model_path.suffix == ".json":  # XGBoost's version-safe format
-                self.model = xgb.XGBClassifier()
-                self.model.load_model(self.model_path)
-            else:
-                self.model = joblib.load(self.model_path)
+            if self.model_path.suffix == ".json":  # XGBoost's native, version-safe format
+                self.model = xgb.Booster()
+                self.model.load_model(str(self.model_path))
+            else:  # legacy scikit-learn pickle: only works where scikit-learn is installed (training scripts)
+                import joblib
+                pipeline = joblib.load(self.model_path)
+                self.model = pipeline.steps[-1][1].get_booster() if hasattr(pipeline, "steps") else pipeline.get_booster()
+            if self.model.feature_names and list(self.model.feature_names) != list(self.features):
+                raise ValueError(f"model expects {self.model.feature_names}, API sends {self.features}")
             self.metadata = (json.loads(self.metadata_path.read_text()) if self.metadata_path.exists()
                              else dict(self.default_metadata))
             if self.uncertainty_path.exists():
@@ -216,20 +224,18 @@ class ModelBundle:
             logger.error(f"✗ {self.id}: failed to load model: {e}")
             self.is_loaded = False
 
-    def _raw_model(self):
-        if hasattr(self.model, "named_steps"):
-            return (self.model.named_steps.get("model") or self.model.named_steps.get("classifier")
-                    or self.model.steps[-1][1])
-        return self.model
-
     def row(self, patient: "PatientInput") -> List[float]:
         values = patient.model_dump()
         return [float(values[f]) for f in self.features]
 
+    def _matrix(self, X) -> "xgb.DMatrix":
+        return xgb.DMatrix(np.asarray(X, dtype=float), feature_names=self.features)
+
     def predict_matrix(self, X) -> np.ndarray:
         if not self.is_loaded or self.model is None:
             raise RuntimeError("Model not loaded")
-        return self.model.predict_proba(np.asarray(X, dtype=float))[:, 1]
+        # binary:logistic boosters return the probability of class 1, the same as predict_proba(X)[:, 1]
+        return self.model.predict(self._matrix(X))
 
     def predict(self, patient: "PatientInput") -> Dict[str, Any]:
         risk = float(self.predict_matrix([self.row(patient)])[0])
@@ -251,16 +257,15 @@ class ModelBundle:
         pred_contribs gives the same values as shap.TreeExplainer without the shap library.
         Values are in log-odds; with the baseline they add up exactly to the prediction.
         """
-        raw = self._raw_model()
-        if not hasattr(raw, "get_booster"):
-            raise RuntimeError("SHAP explanations require an XGBoost model")
-        X = pd.DataFrame([self.row(patient)], columns=self.features)
-        contribs = raw.get_booster().predict(xgb.DMatrix(X), pred_contribs=True)[0]
+        if not self.is_loaded or self.model is None:
+            raise RuntimeError("Model not loaded")
+        row = self.row(patient)
+        contribs = self.model.predict(self._matrix([row]), pred_contribs=True)[0]
         shap_values, bias = contribs[:-1], float(contribs[-1])
         explanations = [
             {"feature": name, "value": float(value), "shap_value": round(float(sv), 4),
              "impact": "positive" if sv > 0 else "negative", "feature_rank": 0}
-            for name, value, sv in zip(self.features, X.iloc[0], shap_values)
+            for name, value, sv in zip(self.features, row, shap_values)
         ]
         explanations.sort(key=lambda x: abs(x["shap_value"]), reverse=True)
         for idx, exp in enumerate(explanations):
@@ -519,6 +524,54 @@ def _describe_row_error(err: ValidationError, values: Dict[str, Any]) -> str:
     return f"{field}: {message}" if field else message
 
 
+def _read_csv(contents: bytes):
+    """Parse an uploaded CSV with Python's built-in reader (no pandas, so the server starts faster).
+
+    Returns the lower-cased header and a list of (line number, {column: text}) records.
+    The delimiter is detected from the header line, so comma- and semicolon-separated files both work.
+    Completely blank lines are ignored.
+    """
+    text = contents.decode("utf-8-sig")  # -sig drops the byte-order mark Excel adds
+    first_line = next((line for line in text.splitlines() if line.strip()), "")
+    try:
+        delimiter = csv.Sniffer().sniff(first_line, delimiters=",;\t").delimiter
+    except csv.Error:
+        delimiter = ","
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    header: List[str] = []
+    records = []
+    for cells in reader:
+        if not any(cell.strip() for cell in cells):
+            continue
+        if not header:
+            header = [cell.strip().lower() for cell in cells]
+            continue
+        records.append((reader.line_num, dict(zip(header, cells))))
+    return header, records
+
+
+def _to_number(text: str) -> Optional[float]:
+    """A model input cell as a number, or None when it is blank or not a number."""
+    try:
+        number = float(text.strip())
+    except ValueError:
+        return None
+    if math.isnan(number):
+        return None
+    return int(number) if number.is_integer() else number
+
+
+def _cell_value(text: str) -> Any:
+    """A cell for the results table: a number where it is one, otherwise the original text (blank -> None)."""
+    text = text.strip()
+    if not text:
+        return None
+    number = _to_number(text)
+    if number is None or not math.isfinite(number):
+        return text
+    return number
+
+
 @app.post("/api/batch-predict")
 async def batch_predict(background_tasks: BackgroundTasks, file: UploadFile = File(...), model: str = MODEL_QUERY):
     """Score many patients from a CSV file.
@@ -537,33 +590,30 @@ async def batch_predict(background_tasks: BackgroundTasks, file: UploadFile = Fi
         raise HTTPException(status_code=413, detail=f"File is too large. The limit is {MAX_UPLOAD_BYTES // 1_000_000} MB.")
 
     try:
-        # sep=None detects the delimiter, so comma- and semicolon-separated files both work
-        df = pd.read_csv(io.BytesIO(contents), sep=None, engine="python")
-    except Exception:
+        header, records = _read_csv(contents)
+    except (UnicodeDecodeError, csv.Error):
         raise HTTPException(status_code=400, detail="Could not read the file as CSV")
-    df.columns = [str(c).strip().lower() for c in df.columns]
 
-    if df.empty:
+    if not records:
         raise HTTPException(status_code=400, detail="Uploaded CSV contains no records")
-    if len(df) > MAX_BATCH_ROWS:
-        raise HTTPException(status_code=400, detail=f"Too many rows ({len(df):,}). The limit is {MAX_BATCH_ROWS:,} per file.")
-    missing = [f for f in m.features if f not in df.columns]
+    if len(records) > MAX_BATCH_ROWS:
+        raise HTTPException(status_code=400, detail=f"Too many rows ({len(records):,}). The limit is {MAX_BATCH_ROWS:,} per file.")
+    missing = [f for f in m.features if f not in header]
     if missing:
         raise HTTPException(status_code=400, detail=f"Missing required columns: {', '.join(missing)}")
 
-    numeric = df[m.features].apply(pd.to_numeric, errors="coerce")
-    valid_index: List[Any] = []
+    kept: List[Dict[str, str]] = []
     patients: List[PatientInput] = []
     skipped: List[Dict[str, Any]] = []
-    for idx, values in zip(df.index, numeric.to_dict(orient="records")):
-        line = int(idx) + 2  # line 1 is the header
-        blank = [k for k, v in values.items() if pd.isna(v)]
+    for line, record in records:
+        values = {f: _to_number(record.get(f, "")) for f in m.features}
+        blank = [k for k, v in values.items() if v is None]
         if blank:
             skipped.append({"line": line, "reason": f"{blank[0]}: missing or not a number"})
             continue
         try:
             patients.append(PatientInput(**values))
-            valid_index.append(idx)
+            kept.append(record)
         except ValidationError as err:
             skipped.append({"line": line, "reason": _describe_row_error(err, values)})
 
@@ -575,9 +625,8 @@ async def batch_predict(background_tasks: BackgroundTasks, file: UploadFile = Fi
         except Exception as e:
             logger.error(f"Batch prediction error: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail="Batch prediction failed")
-        rows = df.loc[valid_index]
-        rows = rows.astype(object).where(rows.notna(), None)  # blank extra columns -> null, never NaN
-        for row, p in zip(rows.to_dict(orient="records"), probabilities):
+        for record, p in zip(kept, probabilities):
+            row = {column: _cell_value(record.get(column, "")) for column in header}  # blank cells -> null
             row["risk_score"] = round(float(p), 4)
             row["high_risk"] = bool(p >= 0.5)
             results.append(row)
@@ -585,7 +634,7 @@ async def batch_predict(background_tasks: BackgroundTasks, file: UploadFile = Fi
                                   [risk_category(float(p)) for p in probabilities], m.features)
 
     return {
-        "total_records": int(len(df)),
+        "total_records": len(records),
         "scored_records": len(results),
         "skipped_records": len(skipped),
         "high_risk_count": sum(r["high_risk"] for r in results),

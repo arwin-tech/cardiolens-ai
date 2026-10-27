@@ -48,11 +48,37 @@ def update_frontend_report(key, value):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
+def export_native_model(pipeline):
+    """The API serves this model as native XGBoost JSON, so the server needs no scikit-learn or pandas.
+
+    Re-run this script after retraining: it re-exports kaggle_model.json and refreshes the reference
+    predictions that the backend tests use to prove the export scores exactly like the pickle.
+    """
+    import xgboost as xgb
+    booster = pipeline.steps[-1][1].get_booster()
+    booster.save_model(str(ROOT / "backend" / "models" / "kaggle_model.json"))
+    rng = np.random.default_rng(2026)
+    n = 300
+    patients = np.column_stack([
+        rng.integers(30, 66, n), rng.integers(1, 3, n), rng.integers(145, 200, n), rng.integers(45, 150, n),
+        rng.integers(95, 200, n), rng.integers(60, 95, n), rng.integers(1, 4, n), rng.integers(1, 4, n),
+        rng.integers(0, 2, n), rng.integers(0, 2, n), rng.integers(0, 2, n)]).astype(float)
+    risk = pipeline.predict_proba(patients)[:, 1]
+    contribs = booster.predict(xgb.DMatrix(patients[:20], feature_names=FEATURES), pred_contribs=True)
+    fixtures = ROOT / "backend" / "test_fixtures"
+    fixtures.mkdir(exist_ok=True)
+    (fixtures / "kaggle_reference_predictions.json").write_text(json.dumps(
+        {"features": FEATURES, "patients": patients.tolist(), "risk": risk.tolist(),
+         "shap_first_20": contribs.tolist()}))
+    print("Exported backend/models/kaggle_model.json and refreshed the test reference predictions")
+
+
 def main():
     X_train, X_test, _, y_test = load_and_preprocess_data(str(ROOT / "data" / "cardiovascular_disease.csv"))[:4]
     y_test = np.asarray(y_test)
     model = joblib.load(ROOT / "backend" / "models" / "model_pipeline.pkl")
     scores = model.predict_proba(X_test[FEATURES].to_numpy(dtype=float))[:, 1]
+    export_native_model(model)
 
     idx_cal, idx_eval = train_test_split(np.arange(len(y_test)), test_size=0.5, stratify=y_test, random_state=42)
     print(f"Calibrating Venn-Abers on {len(idx_cal):,} patients (takes about a minute)...")

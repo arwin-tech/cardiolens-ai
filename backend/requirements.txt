@@ -1,16 +1,15 @@
 # API runtime dependencies (Render, Docker and CI all install this file).
-# scikit-learn and XGBoost must stay at the versions the model was saved with.
+# Deliberately no pandas, joblib or scikit-learn: the models load as native XGBoost JSON, and XGBoost
+# imports pandas and scikit-learn whenever they are installed, which slowed every cold start on Render.
+# The training scripts in src/ still use them (see the root requirements.txt).
 fastapi>=0.115.3,<1.0  # 0.115.3+ requires a Starlette without known CVEs
 uvicorn[standard]>=0.24
 pydantic>=2.4,<3
 numpy>=1.24,<3
-pandas>=2.0,<4
-joblib>=1.3
 python-multipart>=0.0.18  # earlier versions have known CVEs
 # Monitoring storage: in-memory SQLite by default, Postgres when DATABASE_URL is set
 sqlalchemy>=2.0,<3
 psycopg[binary]>=3.1
-scikit-learn==1.6.1
 # CPU-only build of XGBoost 2.1.4: identical predictions, without ~800 MB of unused GPU libraries
 xgboost-cpu==2.1.4; sys_platform != "darwin"
 xgboost==2.1.4; sys_platform == "darwin"
